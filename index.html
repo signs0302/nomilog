@@ -548,17 +548,18 @@ function renderGrid(){
   for(const d of orderedDrinks()){
     if(d.cat !== cat){
       cat = d.cat;
-      const on = pin.includes(cat);
+      const c = cat;                       // ハンドラ用にこの回の値を固定する
+      const on = pin.includes(c);
       const h = document.createElement('div');
       h.className = 'gridhead';
       const label = document.createElement('span');
-      label.textContent = cat;
+      label.textContent = c;
       const btn = document.createElement('button');
       btn.className = 'pin' + (on ? ' on' : '');
       btn.textContent = on ? '📌' : '📍';
       btn.title = on ? 'ピン留めを外す' : '一番上にピン留め';
-      btn.setAttribute('aria-label', `${cat}を${on?'ピン留め解除':'一番上にピン留め'}`);
-      btn.addEventListener('click', ()=>togglePin(cat));
+      btn.setAttribute('aria-label', `${c}を${on?'ピン留め解除':'一番上にピン留め'}`);
+      btn.addEventListener('click', ()=>togglePin(c));
       h.append(label, btn);
       el.appendChild(h);
     }
