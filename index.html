@@ -96,8 +96,15 @@
   .drink .nm{font-size:12px; font-weight:700;}
   .drink .g{font-size:10px; color:var(--muted); font-variant-numeric:tabular-nums;}
   .gridhead{grid-column:1/-1; font-size:11px; letter-spacing:.14em; color:var(--amber);
-    font-weight:700; margin:10px 4px 0; opacity:.85;}
+    font-weight:700; margin:10px 4px 0; opacity:.85;
+    display:flex; align-items:center; justify-content:space-between; gap:8px;}
   .gridhead:first-child{margin-top:0;}
+  .gridhead .pin{
+    background:none; border:none; color:var(--muted); font-family:inherit;
+    font-size:14px; line-height:1; padding:4px 6px; border-radius:8px; opacity:.5;
+  }
+  .gridhead .pin.on{opacity:1; color:var(--amber);}
+  .gridhead .pin:active{background:var(--surface2);}
 
   /* ---- toast ---- */
   #toast{
@@ -335,7 +342,11 @@ const DRINKS = [
   {cat:'梅酒・泡盛', id:'umeMug', ico:'☕', nm:'梅酒 マグ半分ストレート', ml:150, pct:13, sub:'原酒150ml / 15.6g'},
   // --- 日本酒 ---
   {cat:'日本酒', id:'sake',   ico:'🍶', nm:'日本酒1合', ml:180, pct:15},
+  {cat:'日本酒', id:'sakeHalf',ico:'🍶', nm:'日本酒半合', ml:90, pct:15},
+  {cat:'日本酒', id:'sake60', ico:'🍶', nm:'日本酒60ml', ml:60, pct:15},
+  {cat:'日本酒', id:'sake120',ico:'🍶', nm:'日本酒120ml', ml:120, pct:15},
   {cat:'日本酒', id:'atsukan',ico:'♨️', nm:'熱燗1合',   ml:180, pct:15},
+  {cat:'日本酒', id:'atsukanHalf',ico:'♨️', nm:'熱燗半合', ml:90, pct:15},
   {cat:'日本酒', id:'ochoko', ico:'🍶', nm:'おちょこ',  ml:40,  pct:15},
   {cat:'日本酒', id:'sakeMug', ico:'☕', nm:'日本酒 マグ半分ストレート', ml:150, pct:15, sub:'原酒150ml / 18g'},
   // --- ワイン ---
@@ -351,6 +362,7 @@ const DRINKS = [
   // --- カスタム ---
   {cat:'カスタム', id:'custom', ico:'➕', nm:'カスタム', ml:0, pct:0},
 ];
+const CATS = [...new Set(DRINKS.map(d=>d.cat))];
 const R_OPTS = [ {v:0.68,l:'男性 0.68'}, {v:0.55,l:'女性 0.55'}, {v:0.55,l:'低め(安全側) 0.55'} ];
 const STR_OPTS = [
   {l:'とても弱い', k:1.4}, {l:'弱い', k:1.2}, {l:'ふつう', k:1.0}, {l:'強い', k:0.9}, {l:'とても強い', k:0.8},
@@ -367,7 +379,7 @@ const FB_OPTS = [
 const gOf = (ml,pct)=> Math.round(ml * pct/100 * 0.8 * 10)/10;
 
 /* ================= state ================= */
-const DEFAULTS = { weight:60, rIdx:0, strIdx:2, k:1.0, limit:1.5 };
+const DEFAULTS = { weight:60, rIdx:0, strIdx:2, k:1.0, limit:1.5, pinned:[] };
 let S = { settings:{...DEFAULTS}, entries:[], feedback:{} };
 let storageOk = true;
 function load(){
@@ -514,16 +526,40 @@ function renderStatus(){
 }
 
 /* ================= render: grid & log ================= */
+function pinnedCats(){ return (S.settings.pinned||[]).filter(c=>CATS.includes(c)); }
+function togglePin(cat){
+  const p = pinnedCats();
+  S.settings.pinned = p.includes(cat) ? p.filter(c=>c!==cat) : [cat, ...p];
+  save(); renderGrid();
+}
+function orderedDrinks(){
+  const pin = pinnedCats();
+  const order = [...pin, ...CATS.filter(c=>!pin.includes(c))];
+  return order.flatMap(c=>DRINKS.filter(d=>d.cat===c));
+}
 function renderGrid(){
   const el = document.getElementById('drinkGrid');
-  if(el.childElementCount) return;
+  const sig = pinnedCats().join('|');
+  if(el.childElementCount && el.dataset.sig === sig) return;
+  el.dataset.sig = sig;
+  el.textContent = '';
+  const pin = pinnedCats();
   let cat = null;
-  for(const d of DRINKS){
+  for(const d of orderedDrinks()){
     if(d.cat !== cat){
       cat = d.cat;
+      const on = pin.includes(cat);
       const h = document.createElement('div');
       h.className = 'gridhead';
-      h.textContent = cat;
+      const label = document.createElement('span');
+      label.textContent = cat;
+      const btn = document.createElement('button');
+      btn.className = 'pin' + (on ? ' on' : '');
+      btn.textContent = on ? '📌' : '📍';
+      btn.title = on ? 'ピン留めを外す' : '一番上にピン留め';
+      btn.setAttribute('aria-label', `${cat}を${on?'ピン留め解除':'一番上にピン留め'}`);
+      btn.addEventListener('click', ()=>togglePin(cat));
+      h.append(label, btn);
       el.appendChild(h);
     }
     const b = document.createElement('button');
