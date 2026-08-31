@@ -101,7 +101,10 @@
   .gridhead:first-child{margin-top:0;}
   .gridhead .pin{
     background:none; border:none; color:var(--muted); font-family:inherit;
-    font-size:14px; line-height:1; padding:4px 6px; border-radius:8px; opacity:.5;
+    font-size:15px; line-height:1; border-radius:10px; opacity:.55;
+    /* 指で押しやすいように 44px 角を確保する */
+    min-width:44px; height:44px; margin:-11px -8px -11px 0;
+    display:flex; align-items:center; justify-content:center;
   }
   .gridhead .pin.on{opacity:1; color:var(--amber);}
   .gridhead .pin:active{background:var(--surface2);}
@@ -286,6 +289,7 @@
         <button id="btnWipe" class="warn">全消去</button>
       </div>
       <div class="kview" id="storeNote"></div>
+      <div class="kview" id="verNote"></div>
     </div>
   </section>
 </main>
@@ -316,6 +320,7 @@
 <script>
 'use strict';
 /* ================= model constants ================= */
+const VERSION = '2026-08-31a';  // 設定画面の末尾に表示。キャッシュ切り分け用
 const BETA = 0.15;            // 分解速度 ‰/h
 const ABSORB_MIN = 40;        // 吸収にかかる時間(分)
 const SESSION_GAP_H = 8;      // これ以上空いたら別セッション
@@ -544,6 +549,10 @@ function togglePin(cat){
   const p = pinnedCats();
   S.settings.pinned = p.includes(cat) ? p.filter(c=>c!==cat) : [cat, ...p];
   save(); renderGrid();
+  // 並びが変わると押した場所が画面外へ飛ぶので、そのカテゴリまでスクロールし直す
+  const el = document.getElementById('drinkGrid');
+  const h = [...el.querySelectorAll('.gridhead')].find(h=>h.firstChild.textContent===cat);
+  if(h) h.scrollIntoView({block:'start', behavior:'smooth'});
 }
 function orderedDrinks(){
   const pin = pinnedCats();
@@ -811,6 +820,7 @@ function renderSettings(){
   document.getElementById('storeNote').textContent = storageOk
     ? 'データはこの端末(ブラウザ)内にのみ保存されます。'
     : '⚠️ この環境では自動保存が使えません。終了前に必ず「書き出す」でバックアップしてください。';
+  document.getElementById('verNote').textContent = `バージョン ${VERSION}`;
 }
 document.getElementById('inWeight').addEventListener('change', ev=>{
   const v = Number(ev.target.value);
