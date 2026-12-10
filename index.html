@@ -182,11 +182,12 @@
   .set{background:var(--surface); border:1px solid var(--line); border-radius:14px;
     padding:14px 16px; margin-bottom:12px;}
   .set label{display:block; font-size:12px; color:var(--muted); letter-spacing:.08em; margin-bottom:6px;}
-  .set input[type=number], .set select, .set textarea{
+  .set input[type=number], .set input[type=text], .set select, .set textarea{
     width:100%; background:var(--surface2); color:var(--ink); border:1px solid var(--line);
     border-radius:10px; padding:10px 12px; font-size:16px; font-family:inherit;
   }
   .set textarea{font-size:11px; height:90px; font-family:ui-monospace,monospace;}
+  #inCoasterId{font-family:ui-monospace,monospace; letter-spacing:.08em;}
   .segs{display:flex; gap:6px; flex-wrap:wrap;}
   .segs button{
     flex:1; min-width:56px; background:var(--surface2); color:var(--ink2);
@@ -284,6 +285,15 @@
       <label>「あと何杯」の基準にする段階</label>
       <div class="segs" id="segLimit"></div>
     </div>
+    <h2 class="sec">コースター連携</h2>
+    <div class="set">
+      <label>光るコースターに今の状態を送る</label>
+      <div class="segs" id="segCoaster"></div>
+      <label style="margin-top:12px">コースターID（小文字英数字6〜20文字。コースター側にも同じIDを設定）</label>
+      <input type="text" id="inCoasterId" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false">
+      <div class="btnrow"><button id="btnCoasterId">作り直す</button></div>
+      <div class="kview" id="coasterNote"></div>
+    </div>
     <h2 class="sec">データ</h2>
     <div class="set">
       <label>バックアップ（コピーして保存 / 貼り付けて読み込み）</label>
@@ -325,7 +335,7 @@
 <script>
 'use strict';
 /* ================= model constants ================= */
-const VERSION = '2026-08-31c';  // 設定画面の末尾に表示。キャッシュ切り分け用
+const VERSION = '2026-12-10a';  // 設定画面の末尾に表示。キャッシュ切り分け用
 const BETA = 0.15;            // 分解速度 ‰/h
 const ABSORB_MIN = 40;        // 吸収にかかる時間(分)
 const SESSION_GAP_H = 8;      // これ以上空いたら別セッション
@@ -402,7 +412,8 @@ const FB_OPTS = [
 const gOf = (ml,pct)=> Math.round(ml * pct/100 * 0.8 * 10)/10;
 
 /* ================= state ================= */
-const DEFAULTS = { weight:60, rIdx:0, strIdx:2, k:1.0, limit:1.5, pinned:[] };
+// coasterOn / coasterId: 光るコースター連携。ID は空のまま始め、初回の render() で作る
+const DEFAULTS = { weight:60, rIdx:0, strIdx:2, k:1.0, limit:1.5, pinned:[], coasterOn:false, coasterId:'' };
 let S = { settings:{...DEFAULTS}, entries:[], feedback:{} };
 let storageOk = true;
 function load(){
@@ -427,20 +438,20 @@ function sessions(){
   }
   return out;
 }
-function currentSession(){
+function currentSession(now=Date.now()){
   const ss = sessions();
   if(!ss.length) return null;
   const last = ss[ss.length-1];
   const lastT = last.entries[last.entries.length-1].t;
-  if(Date.now() - lastT < SESSION_GAP_H*3600e3) return last;
+  if(now - lastT < SESSION_GAP_H*3600e3) return last;
   return null;
 }
 
 /* ================= BAC simulation =================
    5分刻みで  dB = 吸収 − β·dt  を積む(0でクランプ)。 */
-function simulate(entries, fromT, toT){
+function simulate(entries, fromT, toT, set=S.settings){
   const stepMs = 5*60e3;
-  const {weight, rIdx} = S.settings;
+  const {weight, rIdx} = set;
   const r = R_OPTS[rIdx].v;
   const perG = 1/(weight*r);           // 1gあたりの上昇 ‰
   const pts = [];
@@ -462,17 +473,38 @@ function absorbedFrac(t, drinkT){
   if(m>=ABSORB_MIN) return 1;
   return m/ABSORB_MIN;
 }
-function currentBac(){
-  const cs = currentSession();
+function currentBac(now=Date.now()){
+  const cs = currentSession(now);
   if(!cs) return {bac:0, cs:null, pts:[]};
   const from = cs.entries[0].t - 5*60e3;
-  const pts = simulate(cs.entries, from, Date.now());
+  const pts = simulate(cs.entries, from, now);
   return {bac:pts[pts.length-1].bac, cs, pts};
 }
 function stageOf(eff){
   let st = STAGES[0];
   for(const s of STAGES){ if(eff >= s.min) st = s; }
   return st;
+}
+// 時刻 T・BAC bac のときの「段階 / あと何杯 n / hot」。renderStatus() と予定表の両方で使う。
+// entries は現在のセッションの記録(時刻順)、無ければ null。T が最後の記録から
+// SESSION_GAP_H 以上あとなら記録なし扱い(cs=false。画面の currentSession() と同じ判定)。
+function stateAt(entries, T, bac, set=S.settings){
+  const lastE = entries && entries.length ? entries[entries.length-1] : null;
+  const cs = !!lastE && T - lastE.t < SESSION_GAP_H*3600e3;
+  const k = set.k;
+  const eff = bac*k;
+  const st = stageOf(eff);
+  const lo = eff*(1-RANGE_PCT), hi = eff*(1+RANGE_PCT);
+  const limit = set.limit;
+
+  // あと何杯: 直近の酒(なければ生中)換算
+  const baseE = cs ? lastE : null;
+  const baseD = baseE ? (DRINKS.find(d=>d.id===baseE.id) || DRINKS[0]) : DRINKS[0];
+  const baseG = baseE ? baseE.g : gOf(baseD.ml, baseD.pct);
+  const perDrink = baseG / (set.weight * R_OPTS[set.rIdx].v) * k;
+  const n = Math.floor(Math.max(0, (limit - hi)) / perDrink);  // 安全側=推定上限で計算
+  const hot = eff >= limit || n===0;
+  return {cs, eff, lo, hi, st, stageIdx:STAGES.indexOf(st), baseD, n, hot};
 }
 
 /* ================= record ================= */
@@ -495,26 +527,17 @@ document.getElementById('btnUndo').addEventListener('click', ()=>{
 /* ================= render: status ================= */
 function fmtTime(t){ const d=new Date(t); return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0'); }
 function render(){
+  ensureCoasterId();
   renderStatus(); renderGrid(); renderLog(); renderChart(); renderHist(); renderSettings(); renderFeedback();
+  coasterApply(); coasterSync();
 }
 function renderStatus(){
   const el = document.getElementById('statusCard');
-  const {bac, cs} = currentBac();
-  const k = S.settings.k;
-  const eff = bac*k;
-  const st = stageOf(eff);
-  const lo = eff*(1-RANGE_PCT), hi = eff*(1+RANGE_PCT);
+  const now = Date.now();
+  const {bac, cs} = currentBac(now);
+  const {st, lo, hi, baseD, n, hot} = stateAt(cs ? cs.entries : null, now, bac);
   const stLo = stageOf(lo), stHi = stageOf(hi);
-  const limit = S.settings.limit;
-  const limitName = LIMIT_OPTS.find(o=>o.v===limit).l;
-
-  // あと何杯: 直近の酒(なければ生中)換算
-  const lastE = cs ? cs.entries[cs.entries.length-1] : null;
-  const baseD = lastE ? (DRINKS.find(d=>d.id===lastE.id) || DRINKS[0]) : DRINKS[0];
-  const baseG = lastE ? lastE.g : gOf(baseD.ml, baseD.pct);
-  const perDrink = baseG / (S.settings.weight * R_OPTS[S.settings.rIdx].v) * k;
-  let n = Math.floor(Math.max(0, (limit - hi)) / perDrink);  // 安全側=推定上限で計算
-  const hot = eff >= limit || n===0;
+  const limitName = LIMIT_OPTS.find(o=>o.v===S.settings.limit).l;
 
   const rangeTxt = cs ? `推定 ${lo.toFixed(2)}〜${hi.toFixed(2)} ‰` : '飲酒記録なし';
   const stageTxt = cs
@@ -825,6 +848,11 @@ function renderSettings(){
       ()=>LIMIT_OPTS.findIndex(o=>o.v===S.settings.limit), i=>{S.settings.limit=LIMIT_OPTS[i].v;});
   document.getElementById('kview').textContent =
     `現在の感受性係数 k = ${S.settings.k.toFixed(2)}（1.0=標準。大きいほど酔いやすい判定。ふり返り回答で自動更新）`;
+  seg(document.getElementById('segCoaster'), [{l:'オフ'},{l:'オン'}],
+      ()=>S.settings.coasterOn ? 1 : 0, i=>{S.settings.coasterOn = i===1;});
+  const cid = document.getElementById('inCoasterId');
+  if(document.activeElement!==cid) cid.value = S.settings.coasterId;
+  renderCoasterNote();
   document.getElementById('storeNote').textContent = storageOk
     ? 'データはこの端末(ブラウザ)内にのみ保存されます。'
     : '⚠️ この環境では自動保存が使えません。終了前に必ず「書き出す」でバックアップしてください。';
@@ -846,7 +874,9 @@ document.getElementById('btnImport').addEventListener('click', ()=>{
   try{
     const p = JSON.parse(document.getElementById('ioArea').value);
     if(!p.settings || !Array.isArray(p.entries)) throw 0;
-    S = {settings:{...DEFAULTS,...p.settings}, entries:p.entries, feedback:p.feedback||{}};
+    // 連携設定を持たない古いバックアップでは、この端末の連携設定(ID含む)をそのまま使う
+    const {coasterOn, coasterId} = S.settings;
+    S = {settings:{...DEFAULTS, coasterOn, coasterId, ...p.settings}, entries:p.entries, feedback:p.feedback||{}};
     save(); render();
     document.getElementById('ioArea').value='読み込みました ✓';
   }catch(e){ document.getElementById('ioArea').value='読み込み失敗: JSONが不正です'; }
@@ -863,6 +893,238 @@ document.getElementById('btnWipe').addEventListener('click', ev=>{
   save(); render();
   ev.target.textContent='全消去';
   wipeArmed = false;
+});
+
+/* ================= coaster link (MQTT over WebSocket) =================
+   公開ブローカーの nomilog/<コースターID>/state に retain 付きで送る。iOS はアプリを閉じると
+   JS が止まるので、「これ以上飲まない前提」の今後の変化点もまとめて送り、コースターは
+   時刻を見て自分で表示を切り替える。 */
+const MQTT_URL = 'wss://broker.hivemq.com:8884/mqtt';
+const MQTT_KEEPALIVE = 60;          // 秒
+const COASTER_ID_RE = /^[a-z0-9]{6,20}$/;
+const COASTER_MAX_H = 24;           // 予定表の最長(時間)
+const COASTER_MAX_PTS = 40;         // 予定表の変化点の上限
+const COASTER_RESEND_MS = 5*60e3;   // 予定表が同じでも、この間隔を過ぎたら送り直す
+
+function randomAlnum(len){
+  const cs = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let s = '';
+  while(s.length < len){
+    for(const b of crypto.getRandomValues(new Uint8Array(len))){
+      if(b < 252 && s.length < len) s += cs[b % 36];   // 252=36×7。偏りが出ないよう端数は捨てる
+    }
+  }
+  return s;
+}
+function ensureCoasterId(){
+  if(COASTER_ID_RE.test(S.settings.coasterId || '')) return;
+  S.settings.coasterId = randomAlnum(10);
+  save();
+}
+function coasterTopic(id){ return `nomilog/${id}/state`; }
+
+// 予定表(ペイロード)を作る。entries は now 時点の現在のセッションの記録(時刻順)、無ければ null。
+// simulate() と同じ 5 分刻みの格子(currentBac() と同じ起点)で先を計算し、画面に出る状態
+// (stateAt) が変わる時点だけを [now からの経過秒, 段階, あと何杯, hot] で並べる。
+function coasterPayload(entries, now, set=S.settings){
+  const t = Math.floor(now/1000);
+  if(!entries || !entries.length) return {v:1, t, tl:[[0,0,-1,0]]};
+  const lastT = entries[entries.length-1].t;
+  const sessEnd = lastT + SESSION_GAP_H*3600e3;     // ここから画面は「記録なし」になる
+  const limitT = now + COASTER_MAX_H*3600e3;
+  const absorbedT = lastT + ABSORB_MIN*60e3;        // これ以降は BAC が上がらない
+  const pts = simulate(entries, entries[0].t - 5*60e3, Math.min(sessEnd, limitT), set);
+  const tl = [];
+  const add = (T, bac)=>{
+    const s = stateAt(entries, T, bac, set);
+    // コースターが見るのは n の -1/0/1/2以上 の区別だけなので、99 で頭打ちにして長さを抑える
+    const cur = s.cs ? [s.stageIdx, Number.isFinite(s.n) ? Math.min(s.n, 99) : 99, s.hot ? 1 : 0] : [0, -1, 0];
+    const prev = tl[tl.length-1];
+    if(prev && prev[1]===cur[0] && prev[2]===cur[1] && prev[3]===cur[2]) return;
+    tl.push([prev ? Math.max(prev[0]+1, Math.round(T/1000) - t) : 0, ...cur]);
+  };
+  let i = 0;
+  while(i < pts.length && pts[i].t <= now) i++;
+  add(now, i ? pts[i-1].bac : 0);                   // 今(画面と同じ値)
+  let done = false;
+  for(; i < pts.length; i++){
+    add(pts[i].t, pts[i].bac);
+    if(pts[i].bac <= 0 && pts[i].t >= absorbedT){ done = true; break; }   // 分解し終えた
+  }
+  if(!done && sessEnd <= limitT) add(sessEnd, 0);
+  return {v:1, t, tl:tl.slice(0, COASTER_MAX_PTS)};
+}
+
+// ---- MQTT 3.1.1 のパケット組み立て(DOM に依存しない) ----
+const utf8 = new TextEncoder();
+// 残り長の可変長エンコード: 下位 7 ビットずつ、続きがあれば最上位ビットを立てる(最大 4 バイト)
+function mqttLen(n){
+  const out = [];
+  do{
+    let b = n % 128;
+    n = Math.floor(n / 128);
+    if(n > 0) b |= 0x80;
+    out.push(b);
+  }while(n > 0);
+  return out;
+}
+function mqttStr(s){ const b = utf8.encode(s); return [b.length >> 8, b.length & 255, ...b]; }
+function mqttPacket(first, body){ return Uint8Array.from([first, ...mqttLen(body.length), ...body]); }
+// CONNECT: プロトコル名 "MQTT"、レベル 4(=3.1.1)、フラグ 0x02(クリーンセッション)、キープアライブ秒、クライアントID
+function mqttConnect(clientId, keepAlive){
+  return mqttPacket(0x10, [...mqttStr('MQTT'), 4, 0x02, keepAlive >> 8, keepAlive & 255, ...mqttStr(clientId)]);
+}
+// PUBLISH QoS0: パケットIDなし。retain は固定ヘッダの最下位ビット
+function mqttPublish(topic, payload, retain){
+  return mqttPacket(0x30 | (retain ? 1 : 0), [...mqttStr(topic), ...utf8.encode(payload)]);
+}
+const MQTT_PINGREQ = Uint8Array.of(0xC0, 0);
+const MQTT_DISCONNECT = Uint8Array.of(0xE0, 0);
+// 受信バイト列から完全なパケットを切り出す。足りない分は rest に残して次の受信を待つ
+function mqttParse(buf){
+  const packets = [];
+  let i = 0;
+  while(i + 1 < buf.length){
+    let len = 0, mul = 1, j = i + 1, b;
+    do{
+      if(j >= buf.length) return {packets, rest:buf.slice(i)};
+      b = buf[j++];
+      len += (b & 127) * mul;
+      mul *= 128;
+    }while((b & 128) && mul <= 128**3);
+    if(j + len > buf.length) break;
+    packets.push({type:buf[i] >> 4, body:buf.slice(j, j + len)});
+    i = j + len;
+  }
+  return {packets, rest:buf.slice(i)};
+}
+
+// ---- 接続の管理 ----
+const mq = {
+  ws:null, want:'off',   // want: 'on'=つなぎ続ける / 'clear'=消灯を送ってから切る / 'off'
+  ready:false,           // CONNACK を受けた
+  openedAt:0, lastTx:0, pingAt:0, rx:new Uint8Array(0),
+  retry:0, retryTimer:null, tick:null,
+  topicId:'',            // 最後に状態を送ったコースターID(消灯の送り先)
+  lastKey:'', sentAt:0, status:'idle',
+};
+function mqSend(bytes){ mq.ws.send(bytes); mq.lastTx = Date.now(); }
+function mqOpen(){
+  mqClose();
+  clearTimeout(mq.retryTimer); mq.retryTimer = null;
+  let ws;
+  try{ ws = new WebSocket(MQTT_URL, 'mqtt'); }catch(e){ mqLost(); return; }
+  ws.binaryType = 'arraybuffer';
+  Object.assign(mq, {ws, ready:false, openedAt:Date.now(), pingAt:0, rx:new Uint8Array(0)});
+  mq.tick = setInterval(mqTick, 5e3);
+  setCoasterStatus('connecting');
+  ws.onopen = ()=>{ if(ws===mq.ws) mqSend(mqttConnect('nomilog-' + randomAlnum(12), MQTT_KEEPALIVE)); };
+  ws.onmessage = ev=>{ if(ws===mq.ws && ev.data instanceof ArrayBuffer) mqData(new Uint8Array(ev.data)); };
+  ws.onclose = ()=>{ if(ws===mq.ws) mqLost(); };
+}
+function mqClose(){
+  clearInterval(mq.tick); mq.tick = null;
+  const ws = mq.ws;
+  mq.ws = null; mq.ready = false;
+  if(!ws) return;
+  ws.onopen = ws.onmessage = ws.onclose = null;
+  try{ ws.close(); }catch(e){}
+}
+// 切れた・つながらなかった。連携中なら間隔を空けて(5秒から倍々、最長60秒)つなぎ直す
+function mqLost(){
+  mqClose();
+  if(mq.want !== 'on'){ mq.want = 'off'; setCoasterStatus('idle'); return; }
+  setCoasterStatus('error');
+  clearTimeout(mq.retryTimer);
+  mq.retryTimer = setTimeout(mqOpen, Math.min(60e3, 5e3 * 2**mq.retry));
+  mq.retry = Math.min(mq.retry + 1, 8);
+}
+function mqTick(){
+  const now = Date.now();
+  if(!mq.ready){ if(now - mq.openedAt > 20e3) mqLost(); return; }       // CONNACK が来ない
+  if(mq.pingAt){ if(now - mq.pingAt > 20e3) mqLost(); return; }          // PINGRESP が来ない
+  if(now - mq.lastTx > (MQTT_KEEPALIVE - 15)*1e3){ mqSend(MQTT_PINGREQ); mq.pingAt = now; }
+}
+function mqData(chunk){
+  const buf = new Uint8Array(mq.rx.length + chunk.length);
+  buf.set(mq.rx); buf.set(chunk, mq.rx.length);
+  const {packets, rest} = mqttParse(buf);
+  mq.rx = rest;
+  for(const p of packets){
+    if(p.type === 2){                               // CONNACK
+      if(p.body[1] !== 0){ mqLost(); return; }      // 接続を断られた
+      mq.ready = true; mq.retry = 0;
+      if(mq.want === 'clear'){ coasterClearAndClose(); return; }
+      setCoasterStatus('connected');
+      coasterSync(true);                            // 接続直後は必ず送る
+    }else if(p.type === 13){                        // PINGRESP
+      mq.pingAt = 0;
+    }
+  }
+}
+function clearPublish(id){
+  return mqttPublish(coasterTopic(id), JSON.stringify(coasterPayload(null, Date.now())), true);
+}
+// 連携をオフにしたとき: 同じトピックへ「記録なし」を 1 回送ってから切る(コースターを消灯させる)
+function coasterClearAndClose(){
+  try{ mqSend(clearPublish(mq.topicId || S.settings.coasterId)); mqSend(MQTT_DISCONNECT); }catch(e){}
+  mq.want = 'off'; mq.lastKey = '';
+  mqClose();
+  setCoasterStatus('idle');
+}
+// 設定(オン/オフ・ID)に接続を合わせる。render() のたびに呼ぶ
+function coasterApply(){
+  const id = S.settings.coasterId;
+  if(S.settings.coasterOn){
+    if(mq.want !== 'on'){ mq.want = 'on'; mq.retry = 0; mqOpen(); return; }
+    if(mq.ready && mq.topicId && mq.topicId !== id){
+      // ID を変えた: 前の ID のコースターを消灯させる。新しい ID へは続く coasterSync() が送る
+      mqSend(clearPublish(mq.topicId));
+      mq.topicId = id;
+    }
+  }else if(mq.want === 'on'){
+    if(mq.ready) coasterClearAndClose();
+    else{ mq.want = 'clear'; if(!mq.ws) mqOpen(); }   // つながったら消灯を送って切る
+  }
+}
+// 状態を送る。予定表が直前と同じで前回から 5 分未満なら送らない(force なら必ず送る)
+function coasterSync(force){
+  if(mq.want !== 'on' || !mq.ready) return;
+  const now = Date.now();
+  const cs = currentSession(now);
+  const p = coasterPayload(cs ? cs.entries : null, now);
+  const id = S.settings.coasterId;
+  // 経過秒は送るたびにずれるので、比べるのは変化点の時刻(先頭は「今」)と状態
+  const key = id + JSON.stringify(p.tl.map((e,i)=>[i ? p.t + e[0] : 0, e[1], e[2], e[3]]));
+  if(!force && key === mq.lastKey && now - mq.sentAt < COASTER_RESEND_MS) return;
+  mqSend(mqttPublish(coasterTopic(id), JSON.stringify(p), true));
+  Object.assign(mq, {topicId:id, lastKey:key, sentAt:now});
+  setCoasterStatus('sent');
+}
+function setCoasterStatus(s){ mq.status = s; renderCoasterNote(); }
+function renderCoasterNote(){
+  const txt = mq.status === 'sent' ? `送信済み ${fmtTime(mq.sentAt)}`
+    : ({connecting:'接続中…', connected:'接続済み', error:'接続エラー（自動で再接続します）'}[mq.status] || '未接続');
+  document.getElementById('coasterNote').textContent = `接続状態: ${txt}`;
+}
+document.getElementById('inCoasterId').addEventListener('change', ev=>{
+  const v = ev.target.value.trim().toLowerCase();
+  if(COASTER_ID_RE.test(v)){ S.settings.coasterId = v; save(); render(); return; }
+  ev.target.value = S.settings.coasterId;
+  document.getElementById('coasterNote').textContent = 'IDは小文字英数字6〜20文字で入力してください（元のIDに戻しました）';
+});
+let regenArmed = false;
+document.getElementById('btnCoasterId').addEventListener('click', ev=>{
+  if(!regenArmed){
+    regenArmed = true;
+    ev.target.textContent = '本当に作り直す？（コースター側も設定し直し。もう一度タップ）';
+    setTimeout(()=>{ regenArmed=false; ev.target.textContent='作り直す'; }, 4000);
+    return;
+  }
+  S.settings.coasterId = randomAlnum(10);
+  save(); render();
+  ev.target.textContent = '作り直す';
+  regenArmed = false;
 });
 
 /* ================= custom dialog ================= */
@@ -891,7 +1153,11 @@ document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click', (
   document.getElementById('page-'+b.dataset.tab).classList.add('active');
 }));
 load(); render();
-setInterval(()=>{ renderStatus(); renderChart(); }, 60e3);  // 1分ごとに再計算
+setInterval(()=>{ renderStatus(); renderChart(); coasterSync(); }, 60e3);  // 1分ごとに再計算
+// iOS では裏に回っている間に接続が切れるので、表に戻ったらつなぎ直して送り直す
+document.addEventListener('visibilitychange', ()=>{
+  if(document.visibilityState === 'visible' && mq.want === 'on'){ mq.retry = 0; mqOpen(); }
+});
 </script>
 
 </body>
