@@ -1,5 +1,5 @@
 /*
-  nomilog_coaster — のみログの飲みすぎ警告に連動して光るコースター（第1段階: 警告に対応して光る）
+  nomilog_coaster — のみログの飲みすぎ警告に連動して光り、載せた物の重さを読めるコースター
   ボード: Seeed Studio XIAO ESP32-C3（FQBN esp32:esp32:XIAO_ESP32C3）
 
   配線
@@ -7,13 +7,17 @@
     5V / GND     -> 2本のスティックの 5V / GND（並列）
     D3  (GPIO5)  -> 220Ω -> 単色 LED アノード、カソード -> GND（補助出力。付けなくても動く）
     BOOT (GPIO9) -> 基板上の BOOT ボタン。3 秒長押しで Wi-Fi 設定とコースターIDを消し、設定ポータルを開き直す
-    D4 / D5 (GPIO6 / GPIO7) は次の段階のロードセル用に空けておく。ストラッピングピン GPIO2 / GPIO8 は使わない
+    3V3 / GND    -> AE-HX711-SIP CN1-1 VDD / CN1-6 GND
+    D4  (GPIO6)  -> AE-HX711-SIP CN1-2 DAT
+    D5  (GPIO7)  -> AE-HX711-SIP CN1-3 CLK
+    ロードセル   -> EXC+: CN2-1 AVDD、EXC-: CN2-2 GND、SIG-: CN3-1 INNA、SIG+: CN3-2 INPA
+    ストラッピングピン GPIO2 / GPIO8 は使わない
 
   必要ライブラリ: WiFiManager (tzapu), PubSubClient, Adafruit NeoPixel, ArduinoJson (v7)
 
   動作: 設定ポータル（AP 名 NomilogCoaster）で Wi-Fi とコースターIDを設定 → broker.hivemq.com:1883 の
   nomilog/<コースターID>/state を購読 → のみログが送る予定表 {"v":1,"t":UNIX秒,"tl":[[経過秒,段階,n,hot],...]}
-  を NTP 時刻と照らして、今に当たる状態で光らせる。
+  を NTP 時刻と照らして、今に当たる状態で光らせる。HX711 の重さはシリアルだけに表示し、光り方や通信には使わない。
 */
 #include <WiFi.h>
 #include <WiFiManager.h>
@@ -23,6 +27,7 @@
 #include <Preferences.h>
 #include <time.h>
 #include <math.h>
+#include "scale_logic.h"
 
 #define NUM_PIXELS 16
 // 明るさ上限 (0-255)。電流の目安 ≈ 個数 × 60mA × 上限/255（16 個を白で全点灯しても 80 なら約 300mA）
@@ -31,6 +36,8 @@
 const uint8_t PIN_PIXELS = 10;  // D10
 const uint8_t PIN_LED = 5;      // D3
 const uint8_t PIN_BOOT = 9;     // BOOT ボタン（押すと LOW）
+const uint8_t PIN_HX_DAT = 6;   // D4
+const uint8_t PIN_HX_CLK = 7;   // D5
 
 const char *AP_NAME = "NomilogCoaster";
 const char *MQTT_HOST = "broker.hivemq.com";
@@ -38,6 +45,11 @@ const uint16_t MQTT_PORT = 1883;
 const uint32_t WIFI_WAIT_MS = 30000;      // 保存済み Wi-Fi にこの時間つながらなければポータルを開く
 const unsigned long PORTAL_RETRY_S = 180; // Wi-Fi 設定済みのときは、この秒数でポータルを閉じて接続をやり直す
 const uint32_t RESET_HOLD_MS = 3000;
+const uint32_t SCALE_NO_DATA_MS = 2000;
+const uint32_t SCALE_PRINT_MS = 500;
+const uint32_t SCALE_READ_INTERVAL_MS = 5;
+const char *PREF_SCALE_ZERO = "scale_zero";
+const char *PREF_SCALE_CPG = "scale_cpg";
 
 // 段階の色（アプリの STAGES と同じ並び）
 const uint32_t STAGE_COLORS[7] = {0x9C8F7B, 0xE3B341, 0xE89A3C, 0xE4762E, 0xD94F30, 0xC22F2F, 0xA62639};
@@ -94,6 +106,36 @@ uint32_t lastFrame = 0;
 // ---- BOOT ボタン ----
 uint32_t btnDownAt = 0;
 bool resetPending = false;
+
+// ---- はかり ----
+namespace scale = nomilog_scale;
+enum class Hx711ReadResult : uint8_t { NotReady, Data, DatStaysLow };
+int32_t scaleSamples[scale::WINDOW_SIZE];
+size_t scaleSampleCount = 0;
+size_t scaleSampleNext = 0;
+scale::WindowStats scaleWindow = {false, 0.0, 0, 0};
+double scaleZeroPoint = 0.0;
+double scaleCountsPerGram = scale::DEFAULT_COUNTS_PER_GRAM;
+bool scaleZeroValid = false;
+bool scaleZeroSaved = false;
+bool scaleCalibrated = false;
+bool scaleEverRead = false;
+bool scaleMissing = false;
+bool scaleInputOutOfRange = false;
+bool scalePrintWeight = false;
+scale::Hx711ResponseState scaleHxResponse = {0, false};
+uint32_t scaleLastDataMs = 0;
+uint32_t scaleLastReadAttemptMs = 0;
+bool scaleReadAttempted = false;
+uint32_t scaleDatHighSinceMs = 0;
+bool scaleDatHighTracking = false;
+uint32_t scaleLastPrintMs = 0;
+uint32_t scaleRateAt = 0;
+uint32_t scaleReadsInPeriod = 0;
+float scaleReadsPerSecond = 0.0f;
+char scaleCommandLine[64];
+size_t scaleCommandLength = 0;
+bool scaleCommandOverflow = false;
 
 bool validId(const String &s) {
   if (s.length() < 6 || s.length() > 20) return false;
@@ -369,6 +411,300 @@ void serviceNet() {
   }
 }
 
+/* ================= はかり ================= */
+
+Hx711ReadResult readHx711(int32_t &value, uint32_t &raw) {
+  if (digitalRead(PIN_HX_DAT) != LOW) return Hx711ReadResult::NotReady;
+
+  raw = 0;
+  noInterrupts();
+  for (uint8_t i = 0; i < 24; ++i) {
+    digitalWrite(PIN_HX_CLK, HIGH);
+    delayMicroseconds(1);
+    raw = (raw << 1) | (digitalRead(PIN_HX_DAT) == HIGH ? 1u : 0u);
+    digitalWrite(PIN_HX_CLK, LOW);
+    delayMicroseconds(1);
+  }
+  digitalWrite(PIN_HX_CLK, HIGH);  // 25 パルス目: 次も A チャンネル、ゲイン 128
+  delayMicroseconds(1);
+  digitalWrite(PIN_HX_CLK, LOW);
+  interrupts();
+  delayMicroseconds(2);
+
+  if (digitalRead(PIN_HX_DAT) != HIGH) return Hx711ReadResult::DatStaysLow;
+
+  raw &= 0x00FFFFFFu;
+  value = scale::signExtend24(raw);
+  return Hx711ReadResult::Data;
+}
+
+bool scaleWindowReady() {
+  return scaleSampleCount == scale::WINDOW_SIZE && scaleWindow.valid;
+}
+
+bool scaleWindowStable() {
+  return !scaleInputOutOfRange && scaleWindowReady() && scale::isStable(scaleWindow, scaleCountsPerGram);
+}
+
+void addScaleSample(int32_t value) {
+  scaleSamples[scaleSampleNext] = value;
+  scaleSampleNext = (scaleSampleNext + 1) % scale::WINDOW_SIZE;
+  if (scaleSampleCount < scale::WINDOW_SIZE) ++scaleSampleCount;
+  scaleWindow = scale::windowStats(scaleSamples, scaleSampleCount);
+
+  if (!scaleZeroValid && scaleWindowStable()) {
+    scaleZeroPoint = scaleWindow.median;
+    scaleZeroValid = true;
+    scaleZeroSaved = false;
+    Serial.printf("[scale] zero set from first stable window: %.1f (not saved)\n", scaleZeroPoint);
+  }
+}
+
+bool scaleHasCurrentData(uint32_t now) {
+  return scaleEverRead && !scaleMissing && !scaleHxResponse.notResponding &&
+         now - scaleLastDataMs < SCALE_NO_DATA_MS;
+}
+
+const char *scaleDataState(uint32_t now) {
+  if (scaleHxResponse.notResponding) return "no";
+  if (!scaleEverRead) return scaleMissing ? "no" : "waiting";
+  return scaleHasCurrentData(now) ? "yes" : "no";
+}
+
+void printScaleReading() {
+  if (!scaleHasCurrentData(millis()) || !scaleWindowReady() || !scaleZeroValid) {
+    Serial.println("[scale] weight=n/a, spread=n/a, stable=no, median=n/a");
+    return;
+  }
+  double weight = scale::weightGrams(scaleWindow.median, scaleZeroPoint, scaleCountsPerGram);
+  double spread = scale::spreadGrams(scaleWindow, scaleCountsPerGram);
+  Serial.printf("[scale] weight=%.1f g, spread=%.2f g, stable=%s, median=%.1f\n",
+                weight, spread, scaleWindowStable() ? "yes" : "no", scaleWindow.median);
+}
+
+void printScaleStatus() {
+  uint32_t now = millis();
+  const char *calibration = scaleCalibrated ? "calibrated" : "default, uncalibrated";
+  const char *hx711 = scaleHxResponse.notResponding ? "not-responding-DAT-low" : "normal";
+  if (scaleHasCurrentData(now) && scaleWindowReady() && scaleZeroValid) {
+    double weight = scale::weightGrams(scaleWindow.median, scaleZeroPoint, scaleCountsPerGram);
+    double spread = scale::spreadGrams(scaleWindow, scaleCountsPerGram);
+    Serial.printf("[scale] data=%s, hx711=%s, zero=%.1f (%s), counts/g=%.6f (%s), weight=%.1f g, spread=%.2f g, stable=%s, rate=%.1f/s\n",
+                  scaleDataState(now), hx711, scaleZeroPoint, scaleZeroSaved ? "saved" : "automatic",
+                  scaleCountsPerGram, calibration, weight, spread, scaleWindowStable() ? "yes" : "no",
+                  scaleReadsPerSecond);
+  } else {
+    if (scaleZeroValid) {
+      Serial.printf("[scale] data=%s, hx711=%s, zero=%.1f (%s), counts/g=%.6f (%s), weight=n/a, spread=n/a, stable=no, rate=%.1f/s\n",
+                    scaleDataState(now), hx711, scaleZeroPoint, scaleZeroSaved ? "saved" : "automatic",
+                    scaleCountsPerGram, calibration, scaleReadsPerSecond);
+    } else {
+      Serial.printf("[scale] data=%s, hx711=%s, zero=unset, counts/g=%.6f (%s), weight=n/a, spread=n/a, stable=no, rate=%.1f/s\n",
+                    scaleDataState(now), hx711, scaleCountsPerGram, calibration, scaleReadsPerSecond);
+    }
+  }
+}
+
+void tareScale() {
+  if (!scaleHasCurrentData(millis())) {
+    Serial.println("[scale] tare rejected: no current data");
+    return;
+  }
+  if (!scaleWindowReady()) {
+    Serial.println("[scale] tare rejected: waiting for 10 readings");
+    return;
+  }
+  if (!scaleWindowStable()) {
+    Serial.println("[scale] tare rejected: readings are not stable");
+    return;
+  }
+  if (prefs.putDouble(PREF_SCALE_ZERO, scaleWindow.median) == 0) {
+    Serial.println("[scale] tare rejected: could not save zero point");
+    return;
+  }
+  scaleZeroPoint = scaleWindow.median;
+  scaleZeroValid = true;
+  scaleZeroSaved = true;
+  Serial.printf("[scale] zero point saved: %.1f\n", scaleZeroPoint);
+}
+
+void calibrateScale(double grams) {
+  if (!scaleZeroValid) {
+    Serial.println("[scale] calibration rejected: set zero with t first");
+    return;
+  }
+  if (!scaleHasCurrentData(millis())) {
+    Serial.println("[scale] calibration rejected: no current data");
+    return;
+  }
+  if (!scaleWindowReady()) {
+    Serial.println("[scale] calibration rejected: waiting for 10 readings");
+    return;
+  }
+  if (!scaleWindowStable()) {
+    Serial.println("[scale] calibration rejected: readings are not stable");
+    return;
+  }
+  scale::CalibrationResult result = scale::calculateCalibration(
+      scaleWindow.median, scaleZeroPoint, grams, scale::DEFAULT_COUNTS_PER_GRAM * scale::MIN_CALIBRATION_GRAMS);
+  if (result.status == scale::CalibrationStatus::DifferenceTooSmall) {
+    Serial.println("[scale] calibration rejected: zero-to-weight difference is less than 20 g at the default scale");
+    return;
+  }
+  if (result.status != scale::CalibrationStatus::Ok) {
+    Serial.println("[scale] calibration rejected: enter a positive number of grams");
+    return;
+  }
+  if (prefs.putDouble(PREF_SCALE_CPG, result.countsPerGram) == 0) {
+    Serial.println("[scale] calibration rejected: could not save calibration");
+    return;
+  }
+  scaleCountsPerGram = result.countsPerGram;
+  scaleCalibrated = true;
+  Serial.printf("[scale] calibration saved: %.6f counts/g\n", scaleCountsPerGram);
+}
+
+void resetScaleSettings() {
+  prefs.remove(PREF_SCALE_ZERO);
+  prefs.remove(PREF_SCALE_CPG);
+  scaleZeroPoint = 0.0;
+  scaleCountsPerGram = scale::DEFAULT_COUNTS_PER_GRAM;
+  scaleZeroValid = false;
+  scaleZeroSaved = false;
+  scaleCalibrated = false;
+  scaleSampleCount = 0;
+  scaleSampleNext = 0;
+  scaleWindow = {false, 0.0, 0, 0};
+  Serial.printf("[scale] settings cleared; using default %.6f counts/g\n", scaleCountsPerGram);
+}
+
+void handleScaleCommand(const char *line) {
+  scale::ParsedCommand command = scale::parseCommandLine(line);
+  switch (command.type) {
+    case scale::CommandType::Empty:
+      return;
+    case scale::CommandType::ToggleWeight:
+      scalePrintWeight = !scalePrintWeight;
+      scaleLastPrintMs = millis();
+      Serial.printf("[scale] continuous weight output %s\n", scalePrintWeight ? "on" : "off");
+      return;
+    case scale::CommandType::Tare:
+      tareScale();
+      return;
+    case scale::CommandType::Calibrate:
+      if (command.error != scale::CommandError::None) {
+        Serial.println("[scale] calibration rejected: use c <positive grams>");
+      } else {
+        calibrateScale(command.grams);
+      }
+      return;
+    case scale::CommandType::Status:
+      printScaleStatus();
+      return;
+    case scale::CommandType::ResetScale:
+      resetScaleSettings();
+      return;
+    case scale::CommandType::Help:
+      Serial.println("[scale] commands: w=toggle weight, t=tare, c <grams>=calibrate, s=status, x=clear scale settings, ?=help");
+      return;
+    default:
+      Serial.println("[scale] unknown command; enter ? for help");
+      return;
+  }
+}
+
+void serviceScaleSerial() {
+  uint8_t handled = 0;
+  while (Serial.available() > 0 && handled < 32) {
+    ++handled;
+    char c = static_cast<char>(Serial.read());
+    if (c == '\r' || c == '\n') {
+      if (scaleCommandOverflow) {
+        Serial.println("[scale] unknown command; enter ? for help");
+      } else {
+        scaleCommandLine[scaleCommandLength] = '\0';
+        handleScaleCommand(scaleCommandLine);
+      }
+      scaleCommandLength = 0;
+      scaleCommandOverflow = false;
+    } else if (!scaleCommandOverflow) {
+      if (scaleCommandLength + 1 < sizeof(scaleCommandLine)) {
+        scaleCommandLine[scaleCommandLength++] = c;
+      } else {
+        scaleCommandOverflow = true;
+      }
+    }
+  }
+}
+
+void serviceScale() {
+  uint32_t now = millis();
+  if (digitalRead(PIN_HX_DAT) == HIGH) {
+    if (!scaleDatHighTracking) {
+      scaleDatHighTracking = true;
+      scaleDatHighSinceMs = now;
+    }
+  } else {
+    scaleDatHighTracking = false;
+  }
+
+  if (!scaleReadAttempted || now - scaleLastReadAttemptMs >= SCALE_READ_INTERVAL_MS) {
+    scaleReadAttempted = true;
+    scaleLastReadAttemptMs = now;
+
+    int32_t value;
+    uint32_t raw;
+    Hx711ReadResult result = readHx711(value, raw);
+    if (result == Hx711ReadResult::DatStaysLow) {
+      scaleDatHighTracking = false;
+      scale::Hx711ResponseTransition transition = scale::updateHx711Response(scaleHxResponse, false);
+      if (transition == scale::Hx711ResponseTransition::EnteredNoResponse) {
+        scaleMissing = false;
+        Serial.println("[scale] DAT stays low; check HX711 power, CLK and DAT wiring");
+      }
+    } else if (result == Hx711ReadResult::Data) {
+      scaleDatHighTracking = true;
+      scaleDatHighSinceMs = now;
+      scale::Hx711ResponseTransition transition = scale::updateHx711Response(scaleHxResponse, true);
+      if (transition == scale::Hx711ResponseTransition::Recovered) {
+        Serial.println("[scale] DAT returned high; HX711 response resumed");
+      }
+      if (scaleMissing) {
+        scaleMissing = false;
+        Serial.println("[scale] data resumed");
+      }
+      scaleEverRead = true;
+      scaleLastDataMs = now;
+      ++scaleReadsInPeriod;
+
+      bool outOfRange = raw == 0x007FFFFFu || raw == 0x00800000u;
+      if (outOfRange != scaleInputOutOfRange) {
+        scaleInputOutOfRange = outOfRange;
+        if (outOfRange) Serial.println("[scale] input out of range; check load cell wiring");
+        else Serial.println("[scale] input back in range");
+      }
+      addScaleSample(value);
+    }
+  }
+
+  now = millis();
+  if (!scaleHxResponse.notResponding && scaleDatHighTracking && !scaleMissing &&
+      now - scaleDatHighSinceMs >= SCALE_NO_DATA_MS) {
+    scaleMissing = true;
+    Serial.println("[scale] no data for 2 s; check HX711 wiring");
+  }
+  uint32_t rateElapsed = now - scaleRateAt;
+  if (rateElapsed >= 1000) {
+    scaleReadsPerSecond = scaleReadsInPeriod * 1000.0f / rateElapsed;
+    scaleReadsInPeriod = 0;
+    scaleRateAt = now;
+  }
+  if (scalePrintWeight && now - scaleLastPrintMs >= SCALE_PRINT_MS) {
+    scaleLastPrintMs = now;
+    printScaleReading();
+  }
+}
+
 /* ================= BOOT ボタン ================= */
 
 void serviceButton() {
@@ -405,6 +741,9 @@ void serviceButton() {
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_BOOT, INPUT_PULLUP);
+  pinMode(PIN_HX_DAT, INPUT_PULLUP);
+  pinMode(PIN_HX_CLK, OUTPUT);
+  digitalWrite(PIN_HX_CLK, LOW);
   ledcAttach(PIN_LED, 5000, 8);
   ledcWrite(PIN_LED, 0);
   strip.begin();
@@ -417,6 +756,31 @@ void setup() {
   if (!validId(coasterId)) coasterId = "";
   if (coasterId.length()) Serial.printf("[id] coaster id: %u chars\n", (unsigned)coasterId.length());
   else Serial.println("[id] coaster id not set");
+
+  if (prefs.isKey(PREF_SCALE_ZERO)) {
+    double savedZero = prefs.getDouble(PREF_SCALE_ZERO, 0.0);
+    if (std::isfinite(savedZero)) {
+      scaleZeroPoint = savedZero;
+      scaleZeroValid = true;
+      scaleZeroSaved = true;
+      Serial.printf("[scale] saved zero point: %.1f\n", scaleZeroPoint);
+    }
+  }
+  if (!scaleZeroValid) Serial.println("[scale] zero point not saved; waiting for first stable window");
+
+  if (prefs.isKey(PREF_SCALE_CPG)) {
+    double savedCounts = prefs.getDouble(PREF_SCALE_CPG, scale::DEFAULT_COUNTS_PER_GRAM);
+    if (std::isfinite(savedCounts) && savedCounts != 0.0) {
+      scaleCountsPerGram = savedCounts;
+      scaleCalibrated = true;
+      Serial.printf("[scale] saved calibration: %.6f counts/g\n", scaleCountsPerGram);
+    }
+  }
+  if (!scaleCalibrated) {
+    Serial.printf("[scale] calibration not saved; using default %.6f counts/g\n", scaleCountsPerGram);
+  }
+  scaleLastDataMs = millis();
+  scaleRateAt = scaleLastDataMs;
 
   uint64_t mac = ESP.getEfuseMac();
   snprintf(clientId, sizeof(clientId), "nmlc-%04x%08x", (unsigned)(mac >> 32) & 0xFFFF, (unsigned)(mac & 0xFFFFFFFF));
@@ -443,6 +807,8 @@ void setup() {
 
 void loop() {
   serviceButton();
+  serviceScale();
+  serviceScaleSerial();
   if (!resetPending) serviceNet();
   if (!timeLogged && timeSynced()) {
     timeLogged = true;
